@@ -60,7 +60,7 @@ function gerarCodigoNumerico(venda: Venda, dataEmi: Date) {
 // Gera o DV Modulo 11 e a Chave de 44 digitos
 function gerarChaveAcesso(config: any, venda: Venda, dataEmi: Date) {
   const cUF = "43"; // 43 = RS
-  const AAMM = dataEmi.toISOString().substring(2, 7).replace("-", "");
+  const AAMM = formatarDhEmi(dataEmi).substring(2, 7).replace("-", "");
   const CNPJ = config.cnpj.replace(/\D/g, "").padStart(14, "0");
   const mod = "65"; // NFC-e
   const serie = "001";
@@ -560,13 +560,13 @@ export async function emitirNfce(
         }
         
         // Se não encontrou, tenta na pasta correta dos XML autorizados
-        const pastaAutorizados = path.join(pastaRetorno, "..", "Enviado", "Autorizados", new Date().toISOString().slice(0, 7).replace("-", ""));
+        const pastaAutorizados = path.join(pastaRetorno, "..", "Enviado", "Autorizados", formatarDhEmi(new Date()).slice(0, 7).replace("-", ""));
         try {
           console.log(`[SEFAZ] Tentando buscar em: ${pastaAutorizados}`);
           
           // Verificar se a pasta existe e listar arquivos
           try {
-            const arquivosAutorizados = await fs.readdir(pastaAutorizados);
+            const arquivosAutorizados = await fs.readdir(pastaAutorizados);kfjff
             console.log(`[SEFAZ] Arquivos encontrados em Autorizados:`, arquivosAutorizados.slice(0, 20)); // Mostra só os 20 primeiros
             
             // Procurar especificamente pelo arquivo da chave
