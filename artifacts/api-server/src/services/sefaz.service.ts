@@ -566,7 +566,7 @@ export async function emitirNfce(
           
           // Verificar se a pasta existe e listar arquivos
           try {
-            const arquivosAutorizados = await fs.readdir(pastaAutorizados);kfjff
+            const arquivosAutorizados = await fs.readdir(pastaAutorizados);
             console.log(`[SEFAZ] Arquivos encontrados em Autorizados:`, arquivosAutorizados.slice(0, 20)); // Mostra só os 20 primeiros
             
             // Procurar especificamente pelo arquivo da chave
