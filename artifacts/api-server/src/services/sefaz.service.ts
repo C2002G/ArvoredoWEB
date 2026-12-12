@@ -1,6 +1,6 @@
-import { db } from "@workspace/db";
+import { db, pool } from "@workspace/db";
 import { configFiscalTable, nfceLogsTable, Venda, ItemVenda, Produto, Cliente } from "@workspace/db/schema";
-import { eq } from "drizzle-orm";
+import { and, desc, eq, isNotNull } from "drizzle-orm";
 import { existsSync, promises as fs } from "node:fs";
 import path from "node:path";
 import { XMLBuilder } from "fast-xml-parser";
@@ -12,9 +12,9 @@ import { XMLBuilder } from "fast-xml-parser";
  */
 function normalizarBandeira(bandeira?: string | null): string {
   if (!bandeira) return "99"; // código genérico
-  
+
   const normalized = bandeira.toUpperCase().trim();
-  
+
   // Mapping de nomes para códigos SEFAZ
   const bandeiraMap: Record<string, string> = {
     "VISA": "01",
@@ -35,7 +35,7 @@ function normalizarBandeira(bandeira?: string | null): string {
     "07": "07",
     "08": "08",
   };
-  
+
   return bandeiraMap[normalized] || normalized;
 }
 
@@ -45,8 +45,53 @@ async function getFiscalConfig() {
   return config;
 }
 
-function gerarCodigoNumerico(venda: Venda, dataEmi: Date) {
-  const nNF9 = String(venda.id).padStart(9, "0");
+type NumeracaoNfce = { serie: string; numero: number };
+
+/**
+ * Reserva série + número da NFC-e do ambiente atual.
+ * - Reemissão da mesma venda reaproveita o número da tentativa anterior,
+ *   exceto se a SEFAZ disse que ele já existe (539 ou 204).
+ * - UPDATE ... RETURNING é atômico: duas vendas nunca pegam o mesmo número.
+ */
+async function reservarNumeracaoNfce(config: any, vendaId: number): Promise<NumeracaoNfce> {
+  const sufixo = config.ambiente === "producao" ? "producao" : "homologacao";
+  const serieAtual = String(config[`serie_${sufixo}`] ?? "1");
+
+  const [anterior] = await db
+    .select({
+      numero: nfceLogsTable.numero_nfce,
+      serie: nfceLogsTable.serie_nfce,
+      mensagem: nfceLogsTable.mensagem_status_sefaz,
+    })
+    .from(nfceLogsTable)
+    .where(and(
+      eq(nfceLogsTable.venda_id, vendaId),
+      eq(nfceLogsTable.ambiente, config.ambiente),
+      isNotNull(nfceLogsTable.numero_nfce),
+    ))
+    .orderBy(desc(nfceLogsTable.id))
+    .limit(1);
+
+  const numeroJaExiste = /\[(539|204)\]/.test(anterior?.mensagem ?? "");
+  if (anterior?.numero && anterior.serie === serieAtual && !numeroJaExiste) {
+    return { serie: serieAtual, numero: Number(anterior.numero) };
+  }
+
+  const { rows } = await pool.query(
+    `UPDATE config_fiscal
+        SET ultimo_numero_${sufixo} = ultimo_numero_${sufixo} + 1
+      WHERE id = $1
+  RETURNING serie_${sufixo} AS serie, ultimo_numero_${sufixo} AS numero`,
+    [config.id],
+  );
+  if (!rows[0]) throw new Error("Não foi possível reservar a numeração da NFC-e (config_fiscal não encontrada).");
+  return { serie: String(rows[0].serie), numero: Number(rows[0].numero) };
+}
+
+
+
+function gerarCodigoNumerico(venda: Venda, dataEmi: Date, numero: number) {
+  const nNF9 = String(numero).padStart(9, "0");
   const nNF8 = nNF9.slice(-8);
   const seed = Number(`${venda.id}${dataEmi.getTime()}`.slice(-12));
   let cNF = String(seed % 100_000_000).padStart(8, "0");
@@ -58,15 +103,15 @@ function gerarCodigoNumerico(venda: Venda, dataEmi: Date) {
 }
 
 // Gera o DV Modulo 11 e a Chave de 44 digitos
-function gerarChaveAcesso(config: any, venda: Venda, dataEmi: Date) {
+function gerarChaveAcesso(config: any, venda: Venda, dataEmi: Date, numeracao: NumeracaoNfce) {
   const cUF = "43"; // 43 = RS
   const AAMM = formatarDhEmi(dataEmi).substring(2, 7).replace("-", "");
   const CNPJ = config.cnpj.replace(/\D/g, "").padStart(14, "0");
   const mod = "65"; // NFC-e
-  const serie = "001";
-  const nNF = String(venda.id).padStart(9, "0");
+  const serie = numeracao.serie.padStart(3, "0");
+  const nNF = String(numeracao.numero).padStart(9, "0");
   const tpEmis = "1"; // Normal
-  const cNF = gerarCodigoNumerico(venda, dataEmi);
+  const cNF = gerarCodigoNumerico(venda, dataEmi, numeracao.numero);
   const chaveSemDV = `${cUF}${AAMM}${CNPJ}${mod}${serie}${nNF}${tpEmis}${cNF}`;
 
   let soma = 0;
@@ -135,7 +180,7 @@ function formatarDhEmi(data: Date) {
  */
 function normalizarCSOSN(cstRaw: string | null | undefined): string {
   const cst = String(cstRaw || "").replace(/\D/g, "").replace(/^0+/, "") || "0";
-  
+
   const map: Record<string, string> = {
     // CST regime normal → CSOSN Simples Nacional equivalente
     "0": "102",   // CST 00 — tributado integralmente
@@ -161,7 +206,7 @@ function normalizarCSOSN(cstRaw: string | null | undefined): string {
     "500": "400", // cobrada anteriormente por ST → 400
     "900": "102", // outros → 102
   };
-  
+
   return map[cst] ?? "102"; // default seguro para Simples Nacional
 }
 
@@ -194,28 +239,28 @@ async function buscarArquivoAutorizadoPorChave(pastaRetorno: string, chaveAcesso
   try {
     console.log(`[SEFAZ] Buscando XML autorizado em: ${pastaRetorno}`);
     console.log(`[SEFAZ] Chave de acesso: ${chaveAcesso}`);
-    
+
     const arquivos = await fs.readdir(pastaRetorno);
     console.log(`[SEFAZ] Arquivos encontrados:`, arquivos);
-    
+
     // Filtrar apenas arquivos procNFe.xml
     const procArquivos = arquivos.filter(
       (nome) => nome.toLowerCase().endsWith("-procnfe.xml")
     );
     console.log(`[SEFAZ] Arquivos procNFe encontrados:`, procArquivos);
-    
+
     if (procArquivos.length === 0) {
       console.log(`[SEFAZ] Nenhum arquivo procNFe.xml encontrado`);
       return "";
     }
-    
+
     // PRIMEIRO: Tentar encontrar o arquivo específico pela chave de acesso
     const arquivoEspecifico = procArquivos.find(nome => nome.includes(chaveAcesso));
     if (arquivoEspecifico) {
       console.log(`[SEFAZ] Arquivo específico encontrado pela chave: ${arquivoEspecifico}`);
       const caminhoEspecifico = path.join(pastaRetorno, arquivoEspecifico);
       const conteudoEspecifico = await fs.readFile(caminhoEspecifico, "utf8");
-      
+
       if (conteudoEspecifico.includes("<infNFeSupl>") && conteudoEspecifico.includes("<qrCode>")) {
         console.log(`[SEFAZ] QR Code encontrado no arquivo específico`);
         return conteudoEspecifico;
@@ -225,10 +270,10 @@ async function buscarArquivoAutorizadoPorChave(pastaRetorno: string, chaveAcesso
     } else {
       console.log(`[SEFAZ] Arquivo específico não encontrado para chave: ${chaveAcesso}`);
     }
-    
+
     // SEGUNDO: Se não encontrou o específico ou não tem QR Code, buscar o mais recente
     console.log(`[SEFAZ] Buscando arquivo mais recente como fallback...`);
-    
+
     // Obter arquivos com datas de modificação para encontrar o mais recente
     const arquivosComData = await Promise.all(
       procArquivos.map(async (nome) => {
@@ -241,23 +286,23 @@ async function buscarArquivoAutorizadoPorChave(pastaRetorno: string, chaveAcesso
         };
       })
     );
-    
+
     // Ordenar por data de modificação (mais recente primeiro)
     arquivosComData.sort((a, b) => b.dataModificacao.getTime() - a.dataModificacao.getTime());
-    
+
     console.log(`[SEFAZ] Arquivo mais recente: ${arquivosComData[0].nome}`);
-    
+
     // Ler o arquivo mais recente
     const conteudo = await fs.readFile(arquivosComData[0].caminho, "utf8");
     console.log(`[SEFAZ] Conteúdo do arquivo mais recente (primeiros 500 chars):`, conteudo.substring(0, 500));
-    
+
     // Verificar se tem QR Code
     if (conteudo.includes("<infNFeSupl>") && conteudo.includes("<qrCode>")) {
       console.log(`[SEFAZ] QR Code encontrado no arquivo mais recente`);
       return conteudo;
     } else {
       console.log(`[SEFAZ] Arquivo mais recente não contém QR Code`);
-      
+
       // Se o mais recente não tiver QR Code, tentar os próximos
       for (let i = 1; i < arquivosComData.length; i++) {
         console.log(`[SEFAZ] Tentando próximo arquivo: ${arquivosComData[i].nome}`);
@@ -268,7 +313,7 @@ async function buscarArquivoAutorizadoPorChave(pastaRetorno: string, chaveAcesso
         }
       }
     }
-    
+
     console.log(`[SEFAZ] Nenhum arquivo com QR Code encontrado`);
   } catch (error) {
     console.log(`[SEFAZ] Erro ao buscar arquivo:`, error);
@@ -312,11 +357,15 @@ export async function emitirNfce(
     }
 
     const dataEmi = new Date();
-    const chaveAcesso = gerarChaveAcesso(config, venda, dataEmi);
+    const numeracao = await reservarNumeracaoNfce(config, venda.id);
+    await db.update(nfceLogsTable)
+      .set({ numero_nfce: numeracao.numero, serie_nfce: numeracao.serie })
+      .where(eq(nfceLogsTable.id, log.id));
+    const chaveAcesso = gerarChaveAcesso(config, venda, dataEmi, numeracao);
     console.log(`[SEFAZ] Chave de acesso gerada para venda ${venda.id}: ${chaveAcesso}`);
     const cpfMatch = (venda.observacao || "").match(/(?:CPF_NA_NOTA|CNPJ_NA_NOTA)\s*:\s*(\d{14}|\d{11})/i);
     const documentoDestinatario = cpfMatch?.[1] || cliente?.cpf;
-    
+
     // Detectar se é CPF (11 dígitos) ou CNPJ (14 dígitos)
     const documentoLimpo = documentoDestinatario?.replace(/\D/g, "") || "";
     const isCnpj = documentoLimpo.length === 14;
@@ -333,8 +382,8 @@ export async function emitirNfce(
             cNF: chaveAcesso.substring(35, 43),
             natOp: "VENDA PRESENCIAL",
             mod: "65",
-            serie: "1",
-            nNF: String(venda.id),
+            serie: String(Number(numeracao.serie)),
+            nNF: String(numeracao.numero),
             dhEmi: formatarDhEmi(dataEmi),
             tpNF: "1",
             idDest: "1",
@@ -406,8 +455,8 @@ export async function emitirNfce(
                   // A tag ICMS muda conforme o CSOSN: 102/103 → ICMSSN102, 300 → ICMSSN300, 400 → ICMSSN400
                   const icmsTag =
                     csosn === "300" ? "ICMSSN300"
-                    : csosn === "400" ? "ICMSSN400"
-                    : "ICMSSN102";
+                      : csosn === "400" ? "ICMSSN400"
+                        : "ICMSSN102";
                   return { [icmsTag]: { orig: "0", CSOSN: csosn } };
                 })(),
                 PIS: { PISOutr: { CST: "99", vBC: "0.00", pPIS: "0.00", vPIS: "0.00" } },
@@ -525,7 +574,7 @@ export async function emitirNfce(
           erroTXT = resultadoProRec.mensagem || "Rejeicao retornada em arquivo pro-rec.xml";
           break;
         }
-        
+
         // Verificar arquivos na pasta Retorno para debug
         if (retries % 10 === 0) { // A cada 10 tentativas, listar arquivos
           try {
@@ -538,7 +587,7 @@ export async function emitirNfce(
             // Ignorar erro de leitura
           }
         }
-        
+
         // Tenta buscar na pasta Retorno primeiro
         const xmlGenerico = await buscarArquivoAutorizadoPorChave(pastaRetorno, chaveAcesso);
         if (xmlGenerico) {
@@ -553,22 +602,23 @@ export async function emitirNfce(
               // Se a chave for diferente, NÃO usar este XML
               console.log(`[SEFAZ] XML ignorado por chave incorreta, continuando polling...`);
               autorizadoXML = ""; // Limpar para continuar buscando
+              retries--;
               continue; // Continuar o loop
             }
           }
           break;
         }
-        
+
         // Se não encontrou, tenta na pasta correta dos XML autorizados
         const pastaAutorizados = path.join(pastaRetorno, "..", "Enviado", "Autorizados", formatarDhEmi(new Date()).slice(0, 7).replace("-", ""));
         try {
           console.log(`[SEFAZ] Tentando buscar em: ${pastaAutorizados}`);
-          
+
           // Verificar se a pasta existe e listar arquivos
           try {
             const arquivosAutorizados = await fs.readdir(pastaAutorizados);
             console.log(`[SEFAZ] Arquivos encontrados em Autorizados:`, arquivosAutorizados.slice(0, 20)); // Mostra só os 20 primeiros
-            
+
             // Procurar especificamente pelo arquivo da chave
             const arquivoEspecifico = arquivosAutorizados.find(nome => nome.includes(chaveAcesso));
             if (arquivoEspecifico) {
@@ -579,7 +629,7 @@ export async function emitirNfce(
           } catch (dirError) {
             console.log(`[SEFAZ] Erro ao ler pasta Autorizados:`, dirError);
           }
-          
+
           const xmlAutorizados = await buscarArquivoAutorizadoPorChave(pastaAutorizados, chaveAcesso);
           if (xmlAutorizados) {
             autorizadoXML = xmlAutorizados;
@@ -593,6 +643,7 @@ export async function emitirNfce(
                 // Se a chave for diferente, NÃO usar este XML
                 console.log(`[SEFAZ] XML ignorado por chave incorreta, continuando polling...`);
                 autorizadoXML = ""; // Limpar para continuar buscando
+                retries--;
                 continue; // Continuar o loop
               }
             }
@@ -619,7 +670,7 @@ export async function emitirNfce(
 
     // Para impressão, extraímos o QR Code retornado pelo XML processado
     console.log("[SEFAZ] XML completo para análise (primeiros 1500 chars):", autorizadoXML.substring(0, 1500));
-    
+
     // Verificar especificamente pela tag infNFeSupl
     const infNFeSuplMatch = autorizadoXML.match(/<infNFeSupl>[\s\S]*?<\/infNFeSupl>/i);
     if (infNFeSuplMatch) {
@@ -627,7 +678,7 @@ export async function emitirNfce(
     } else {
       console.log("[SEFAZ] infNFeSupl NÃO encontrado no XML");
     }
-    
+
     // Padrões corrigidos para encontrar o QR Code correto no XML
     const regexPatterns = [
       // Padrão específico para QR Code em infNFeSupl (formato real do XML)
@@ -639,7 +690,7 @@ export async function emitirNfce(
       // Padrão alternativo
       /QR-Code[^>]*>(https?:\/\/[^<]*)<\/QR-Code>/i
     ];
-    
+
     let matchQr = null;
     for (let i = 0; i < regexPatterns.length; i++) {
       matchQr = autorizadoXML.match(regexPatterns[i]);
@@ -648,9 +699,9 @@ export async function emitirNfce(
         break;
       }
     }
-    
+
     const qrCodeUrl = matchQr ? matchQr[1].trim() : "";
-    
+
     if (!qrCodeUrl) {
       console.log("[SEFAZ] AVISO: QR Code não encontrado no XML autorizado");
     }

@@ -25,6 +25,10 @@ export const configFiscalTable = pgTable("config_fiscal", {
   caminho_certificado: text("caminho_certificado").notNull(),
   senha_certificado: text("senha_certificado").notNull(),
   ambiente: ambienteSefazEnum("ambiente").notNull().default("homologacao"),
+  serie_homologacao: text("serie_homologacao").notNull().default("1"),
+  ultimo_numero_homologacao: integer("ultimo_numero_homologacao").notNull().default(0),
+  serie_producao: text("serie_producao").notNull().default("1"),
+  ultimo_numero_producao: integer("ultimo_numero_producao").notNull().default(0),
   criado_em: timestamp("criado_em", { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -34,6 +38,8 @@ export const nfceLogsTable = pgTable("nfce_logs", {
   venda_id: integer("venda_id").notNull().references(() => vendasTable.id),
   status: statusNfceEnum("status").notNull().default("processando"),
   ambiente: ambienteSefazEnum("ambiente").notNull(),
+  numero_nfce: integer("numero_nfce"),
+  serie_nfce: text("serie_nfce"),
   chave_acesso: text("chave_acesso"),
   protocolo: text("protocolo"),
   codigo_status_sefaz: integer("codigo_status_sefaz"),
